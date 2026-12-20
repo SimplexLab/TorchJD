@@ -30,6 +30,7 @@ Abstract base classes
     constant.rst
     cr_mogm.rst
     dualproj.rst
+    entropic_lmo_mgda.rst
     excess_mtl.rst
     fairgrad.rst
     graddrop.rst

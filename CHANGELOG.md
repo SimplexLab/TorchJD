@@ -8,6 +8,10 @@ changelog does not include internal changes that do not affect the user.
 
 ## [Unreleased]
 
+### Added
+
+- Added the stateful `EntropicLMOMGDA` aggregator for the Euclidean and infinity norms.
+
 ### Fixed
 
 - Fixed overflow and precision loss when computing Gramians from mixed-dtype Jacobians in
