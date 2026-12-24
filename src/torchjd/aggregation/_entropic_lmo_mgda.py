@@ -1,5 +1,5 @@
 from math import isfinite, log
-from typing import Literal
+from typing import Any, Literal
 
 import torch
 from torch import Tensor
@@ -22,32 +22,33 @@ class EntropicLMOMGDA(Aggregator, Stateful, _NonDifferentiable):
     subtracts the gradient takes a step along :math:`D_t`. Each call updates the task weights
     for the next call. Weights start uniformly and reset when the number of objectives, input
     dtype, or input device changes. Call :meth:`reset` when starting an independent run or
-    changing the order of the objectives. The weights are excluded from the module state dict.
+    changing the order of the objectives. Initialized task weights are included in the module
+    state dict.
 
+    :param norm: Norm defining the oracle ball, either ``"l2"`` or ``"linf"``.
     :param eta: Positive learning rate for the task-weight update.
     :param radius: Positive radius :math:`R` of the norm ball.
     :param tau: Non-negative entropy regularization coefficient.
     :param kappa: Task-weight floor in :math:`[0, 1/m]`, where :math:`m` is the number of
         objectives. Setting this attribute resets the weights.
-    :param norm: Norm defining the oracle ball, either ``"l2"`` or ``"linf"``.
     """
 
     def __init__(
         self,
+        norm: Literal["l2", "linf"],
         eta: float = 1e-4,
         radius: float = 1.0,
         tau: float = 0.0,
         kappa: float = 0.0,
-        norm: Literal["l2", "linf"] = "l2",
     ) -> None:
         super().__init__()
-        self.register_buffer("_log_weights", None, persistent=False)
+        self.register_buffer("_log_weights", None)
         self._state_key: tuple[int, torch.dtype, torch.device] | None = None
+        self.norm = norm
         self.eta = eta
         self.radius = radius
         self.tau = tau
         self.kappa = kappa
-        self.norm = norm
 
     @property
     def eta(self) -> float:
@@ -109,6 +110,28 @@ class EntropicLMOMGDA(Aggregator, Stateful, _NonDifferentiable):
         self._log_weights = None
         self._state_key = None
 
+    def _load_from_state_dict(
+        self,
+        state_dict: dict[str, Any],
+        prefix: str,
+        local_metadata: dict[str, Any],
+        strict: bool,
+        missing_keys: list[str],
+        unexpected_keys: list[str],
+        error_msgs: list[str],
+    ) -> None:
+        # PyTorch skips buffers registered as None. Allocate from the checkpoint before loading.
+        saved_weights = state_dict.get(prefix + "_log_weights")
+        if isinstance(saved_weights, Tensor):
+            device = None if self._log_weights is None else self._log_weights.device
+            self._log_weights = torch.empty_like(saved_weights, device=device)
+        else:
+            self._log_weights = None
+        self._state_key = None
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
+
     def forward(self, matrix: Matrix, /) -> Tensor:
         m = matrix.shape[0]
         if m == 0:
@@ -118,11 +141,12 @@ class EntropicLMOMGDA(Aggregator, Stateful, _NonDifferentiable):
                 f"Attribute `kappa` must be at most 1/{m}. Found kappa={self.kappa!r}."
             )
 
+        # Use at least float32 for the gradient and weight calculations on low-precision inputs.
         dtype = torch.promote_types(matrix.dtype, torch.float32)
         jacobian = matrix.to(dtype=dtype)
         key = (m, matrix.dtype, matrix.device)
         log_weights = self._log_weights
-        if log_weights is None or self._state_key != key:
+        if log_weights is None or log_weights.shape != (m,) or self._state_key not in (None, key):
             log_weights = jacobian.new_full((m,), -log(m))
         else:
             log_weights = log_weights.to(jacobian)
@@ -169,6 +193,9 @@ class EntropicLMOMGDA(Aggregator, Stateful, _NonDifferentiable):
 
     def __repr__(self) -> str:
         return (
-            f"{self.__class__.__name__}(eta={self.eta!r}, radius={self.radius!r}, "
-            f"tau={self.tau!r}, kappa={self.kappa!r}, norm={self.norm!r})"
+            f"{self.__class__.__name__}(norm={self.norm!r}, eta={self.eta!r}, "
+            f"radius={self.radius!r}, tau={self.tau!r}, kappa={self.kappa!r})"
         )
+
+    def __str__(self) -> str:
+        return f"{self.__class__.__name__}({self.norm})"
