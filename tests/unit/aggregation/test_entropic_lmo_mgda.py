@@ -28,6 +28,9 @@ def test_representations() -> None:
     )
     assert str(aggregator) == "EntropicLMOMGDA(l2)"
     assert str(EntropicLMOMGDA(norm="linf")) == "EntropicLMOMGDA(linf)"
+    with_momentum = EntropicLMOMGDA(norm="linf", alpha=0.25)
+    assert str(with_momentum) == "EntropicLMOMGDA(linf, alpha=0.25)"
+    assert repr(with_momentum).endswith("kappa=0.0, alpha=0.25)")
 
 
 @mark.parametrize(
@@ -40,6 +43,9 @@ def test_representations() -> None:
         ("tau", 0.5, -1.0),
         ("kappa", 0.2, 1.1),
         ("norm", "linf", "spectral"),
+        ("alpha", 0.25, 0.0),
+        ("alpha", 1.0, 1.1),
+        ("alpha", 0.25, float("nan")),
     ],
 )
 def test_hyperparameter_validation(name: str, valid: float | str, invalid: float | str) -> None:
@@ -80,6 +86,38 @@ def test_linf_uses_updated_weights_on_next_call() -> None:
     assert_close(aggregator(matrix), tensor_([-2.0, 2.0, 0.0]))
 
 
+@mark.parametrize("norm", ["l2", "linf"])
+@mark.parametrize("alpha", [0.25, 1.0])
+def test_blended_momentum_recurrence(norm: Literal["l2", "linf"], alpha: float) -> None:
+    eta, radius = 0.4, 2.0
+    aggregator = EntropicLMOMGDA(norm=norm, eta=eta, radius=radius, alpha=alpha)
+    matrices = [
+        tensor_([[3.0, -1.0], [-1.0, 2.0]]),
+        tensor_([[-4.0, 2.0], [1.0, 1.0]]),
+        tensor_([[2.0, 3.0], [-2.0, 4.0]]),
+        eye_(2),
+    ]
+    weights = tensor_([0.5, 0.5])
+    momentum = zeros_(2)
+    for step, matrix in enumerate(matrices):
+        if step == 0:
+            expected = zeros_(2)
+        elif norm == "l2":
+            expected = radius * momentum / momentum.norm()
+        else:
+            expected = radius * momentum.sign()
+        assert_close(aggregator(matrix), expected)
+
+        blend = weights @ matrix
+        step_alpha = 1.0 if step == 0 else alpha
+        momentum = (1.0 - step_alpha) * momentum + step_alpha * blend
+        weights = weights * (-eta * (matrix @ expected)).exp()
+        weights = weights / weights.sum()
+        state = aggregator.state_dict()
+        assert_close(state["_momentum"], momentum)
+        assert_close(state["_log_weights"].exp(), weights)
+
+
 @mark.parametrize(
     ("proposal", "expected"),
     [
@@ -110,8 +148,9 @@ def test_weights_recover_after_softmax_underflow() -> None:
     assert_close(aggregator(eye_(2)), tensor_([0.5, 0.5]).sqrt())
 
 
-def test_reset_restores_first_step_behavior() -> None:
-    aggregator = EntropicLMOMGDA(norm="l2", eta=1.0)
+@mark.parametrize("alpha", [None, 0.25])
+def test_reset_restores_first_step_behavior(alpha: float | None) -> None:
+    aggregator = EntropicLMOMGDA(norm="l2", eta=1.0, alpha=alpha)
     matrix = tensor_([[3.0, -1.0], [-1.0, 2.0]])
     first = aggregator(matrix)
     assert not torch.allclose(aggregator(matrix), first)
@@ -120,22 +159,28 @@ def test_reset_restores_first_step_behavior() -> None:
 
 
 @mark.parametrize("initial_objectives", [None, 3])
-def test_state_dict_restores_weights(initial_objectives: int | None) -> None:
-    aggregator = EntropicLMOMGDA(norm="l2", eta=1.0)
-    restored = EntropicLMOMGDA(norm="l2", eta=1.0)
+@mark.parametrize("alpha", [None, 0.25])
+def test_state_dict_restores_weights_and_momentum(
+    initial_objectives: int | None, alpha: float | None
+) -> None:
+    aggregator = EntropicLMOMGDA(norm="l2", eta=1.0, alpha=alpha)
+    restored = EntropicLMOMGDA(norm="l2", eta=1.0, alpha=alpha)
     matrix = tensor_([[3.0, -1.0], [-1.0, 2.0]])
     first = aggregator(matrix)
+    aggregator(matrix)
     if initial_objectives is not None:
         restored(eye_(initial_objectives))
     restored.load_state_dict(aggregator.state_dict())
+    assert_close(restored.state_dict(), aggregator.state_dict())
 
     next_direction = aggregator(matrix)
     assert not torch.allclose(next_direction, first)
     assert_close(restored(matrix), next_direction)
 
 
-def test_loading_uninitialized_state_dict_resets_weights() -> None:
-    aggregator = EntropicLMOMGDA(norm="l2", eta=1.0)
+@mark.parametrize("alpha", [None, 0.25])
+def test_loading_uninitialized_state_dict_resets_state(alpha: float | None) -> None:
+    aggregator = EntropicLMOMGDA(norm="l2", eta=1.0, alpha=alpha)
     matrix = tensor_([[3.0, -1.0], [-1.0, 2.0]])
     state = aggregator.state_dict()
     first = aggregator(matrix)
@@ -158,6 +203,31 @@ def test_changing_input_dtype_resets_weights() -> None:
     assert_close(aggregator(eye_(2, dtype=torch.float64)), expected)
 
 
+def test_changing_parameter_count_resets_momentum_and_weights() -> None:
+    aggregator = EntropicLMOMGDA(norm="linf", eta=1.0, alpha=0.25)
+    matrix = tensor_([[3.0, -1.0], [-1.0, 2.0]])
+    aggregator(matrix)
+    aggregator(matrix)
+
+    wider_matrix = tensor_([[3.0, -1.0, 1.0], [-1.0, 2.0, 1.0]])
+    assert_close(aggregator(wider_matrix), zeros_(3))
+    assert_close(aggregator(wider_matrix), tensor_([1.0, 1.0, 1.0]))
+
+
+def test_enabling_and_disabling_momentum_resets_state() -> None:
+    aggregator = EntropicLMOMGDA(norm="linf", eta=1.0)
+    matrix = tensor_([[3.0, -1.0], [-1.0, 2.0]])
+    first = aggregator(matrix)
+
+    aggregator.alpha = 0.25
+    assert_close(aggregator(matrix), zeros_(2))
+    assert_close(aggregator(matrix), first)
+
+    aggregator.alpha = None
+    assert_close(aggregator(matrix), first)
+    assert "_momentum" not in aggregator.state_dict()
+
+
 @mark.parametrize("norm", ["l2", "linf"])
 def test_zero_blend_is_zero_and_non_differentiable(norm: Literal["l2", "linf"]) -> None:
     matrix = tensor_([[1.0, -2.0], [-1.0, 2.0]], requires_grad=True)
@@ -173,23 +243,37 @@ def test_l2_normalizes_extreme_scales(scale: float) -> None:
 
 
 @mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_low_precision_input_preserves_dtype(dtype: torch.dtype) -> None:
+@mark.parametrize("alpha", [None, 0.25])
+def test_low_precision_input_preserves_dtype(dtype: torch.dtype, alpha: float | None) -> None:
     matrix = tensor_([[3.0, 4.0]], dtype=dtype)
-    assert_close(EntropicLMOMGDA(norm="l2")(matrix), tensor_([0.6, 0.8], dtype=dtype))
+    aggregator = EntropicLMOMGDA(norm="l2", alpha=alpha)
+    if alpha is not None:
+        assert_close(aggregator(matrix), zeros_(2, dtype=dtype))
+        assert aggregator.state_dict()["_momentum"].dtype == torch.float32
+    assert_close(aggregator(matrix), tensor_([0.6, 0.8], dtype=dtype))
 
 
-def test_jac_to_grad_and_optimizer_step() -> None:
+@mark.parametrize(
+    ("alpha", "directions", "expected_parameters"),
+    [
+        (None, [[2.0, 2.0], [-2.0, 2.0]], [0.0, -1.0]),
+        (1.0, [[0.0, 0.0], [2.0, 2.0], [2.0, 2.0], [-2.0, 2.0]], [-0.5, -1.5]),
+    ],
+)
+def test_jac_to_grad_and_optimizer_step(
+    alpha: float | None, directions: list[list[float]], expected_parameters: list[float]
+) -> None:
     x = tensor_([0.0], requires_grad=True)
     y = tensor_([0.0], requires_grad=True)
     optimizer = SGD([x, y], lr=0.25)
-    aggregator = EntropicLMOMGDA(norm="linf", eta=1.0, radius=2.0)
-    for expected in [tensor_([2.0, 2.0]), tensor_([-2.0, 2.0])]:
+    aggregator = EntropicLMOMGDA(norm="linf", eta=1.0, radius=2.0, alpha=alpha)
+    for expected in directions:
         optimizer.zero_grad()
         backward([(3 * x - y).sum(), (-x + 2 * y).sum()])
         jac_to_grad([x, y], aggregator)
         assert x.grad is not None
         assert y.grad is not None
-        assert_close(torch.cat([x.grad, y.grad]), expected)
+        assert_close(torch.cat([x.grad, y.grad]), tensor_(expected))
         optimizer.step()
 
-    assert_close(torch.cat([x, y]), tensor_([0.0, -1.0]))
+    assert_close(torch.cat([x, y]), tensor_(expected_parameters))

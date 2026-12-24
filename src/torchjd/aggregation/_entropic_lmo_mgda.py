@@ -13,24 +13,37 @@ from ._mixins import _NonDifferentiable
 
 class EntropicLMOMGDA(Aggregator, Stateful, _NonDifferentiable):
     r"""
-    :class:`~torchjd.Stateful` :class:`~torchjd.aggregation.Aggregator` implementing Algorithm 1
-    of `Geometry-Aware Multi-Objective Optimization: Norm-Constrained Oracles with Entropic
+    :class:`~torchjd.Stateful` :class:`~torchjd.aggregation.Aggregator` implementing Algorithms 1
+    and 2 of `Geometry-Aware Multi-Objective Optimization: Norm-Constrained Oracles with Entropic
     Weight Updates <https://arxiv.org/abs/2610.13773>`_.
 
-    The linear minimization oracle acts on the flattened weighted sum of the Jacobian rows.
     The aggregation is the negative of the oracle direction :math:`D_t`, so an optimizer that
     subtracts the gradient takes a step along :math:`D_t`. Each call updates the task weights
-    for the next call. Weights start uniformly and reset when the number of objectives, input
-    dtype, or input device changes. Call :meth:`reset` when starting an independent run or
-    changing the order of the objectives. Initialized task weights are included in the module
-    state dict.
+    for the next call. With ``alpha=None`` (Algorithm 1), the oracle acts on the flattened
+    weighted sum of the current Jacobian rows.
+
+    With ``alpha`` set, the oracle acts on the moving average of blended gradients from
+    previous calls. The first call returns zero and initializes the moving average with the
+    full blended gradient. Subsequent calls update the average using the current Jacobian
+    and the task weights from the start of the call. Algorithm 2 in the paper uses
+    ``tau=kappa=0``. Setting either parameter applies the same regularization or clipping
+    as in Algorithm 1.
+
+    Weights start uniformly. The state resets when the number of objectives, input dtype,
+    or input device changes, and also when the number of parameters changes with momentum
+    enabled. Call :meth:`reset` when starting an independent run or changing the order of
+    objectives or parameters. Initialized task weights and momentum are included in the
+    module state dict.
 
     :param norm: Norm defining the oracle ball, either ``"l2"`` or ``"linf"``.
     :param eta: Positive learning rate for the task-weight update.
     :param radius: Positive radius :math:`R` of the norm ball.
     :param tau: Non-negative entropy regularization coefficient.
     :param kappa: Task-weight floor in :math:`[0, 1/m]`, where :math:`m` is the number of
-        objectives. Setting this attribute resets the weights.
+        objectives. Setting this attribute resets the state.
+    :param alpha: Weight assigned to the new blended gradient in the moving average. Must
+        be in :math:`(0, 1]` or ``None`` to disable momentum. Enabling or disabling
+        momentum resets the state.
     """
 
     def __init__(
@@ -40,15 +53,20 @@ class EntropicLMOMGDA(Aggregator, Stateful, _NonDifferentiable):
         radius: float = 1.0,
         tau: float = 0.0,
         kappa: float = 0.0,
+        *,
+        alpha: float | None = None,
     ) -> None:
         super().__init__()
         self.register_buffer("_log_weights", None)
+        self.register_buffer("_momentum", None)
         self._state_key: tuple[int, torch.dtype, torch.device] | None = None
         self.norm = norm
         self.eta = eta
         self.radius = radius
         self.tau = tau
         self.kappa = kappa
+        self._alpha: float | None = None
+        self.alpha = alpha
 
     @property
     def eta(self) -> float:
@@ -105,9 +123,22 @@ class EntropicLMOMGDA(Aggregator, Stateful, _NonDifferentiable):
             raise ValueError(f'Attribute `norm` must be "l2" or "linf". Found norm={value!r}.')
         self._norm = value
 
+    @property
+    def alpha(self) -> float | None:
+        return self._alpha
+
+    @alpha.setter
+    def alpha(self, value: float | None) -> None:
+        if value is not None and not 0.0 < value <= 1.0:
+            raise ValueError(f"Attribute `alpha` must be in (0, 1] or None. Found alpha={value!r}.")
+        if (self._alpha is None) != (value is None):
+            self.reset()
+        self._alpha = value
+
     def reset(self) -> None:
-        """Clears the stored task weights so the next forward starts from uniform."""
+        """Clears the task weights and momentum so the next forward starts from uniform."""
         self._log_weights = None
+        self._momentum = None
         self._state_key = None
 
     def _load_from_state_dict(
@@ -121,12 +152,15 @@ class EntropicLMOMGDA(Aggregator, Stateful, _NonDifferentiable):
         error_msgs: list[str],
     ) -> None:
         # PyTorch skips buffers registered as None. Allocate from the checkpoint before loading.
-        saved_weights = state_dict.get(prefix + "_log_weights")
-        if isinstance(saved_weights, Tensor):
-            device = None if self._log_weights is None else self._log_weights.device
-            self._log_weights = torch.empty_like(saved_weights, device=device)
-        else:
-            self._log_weights = None
+        for name in ("_log_weights", "_momentum"):
+            saved = state_dict.get(prefix + name)
+            current = getattr(self, name)
+            device = None if current is None else current.device
+            setattr(
+                self,
+                name,
+                torch.empty_like(saved, device=device) if isinstance(saved, Tensor) else None,
+            )
         self._state_key = None
         super()._load_from_state_dict(
             state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
@@ -146,12 +180,42 @@ class EntropicLMOMGDA(Aggregator, Stateful, _NonDifferentiable):
         jacobian = matrix.to(dtype=dtype)
         key = (m, matrix.dtype, matrix.device)
         log_weights = self._log_weights
-        if log_weights is None or log_weights.shape != (m,) or self._state_key not in (None, key):
+        alpha = self.alpha
+        momentum = self._momentum if alpha is not None else None
+        if (
+            log_weights is None
+            or log_weights.shape != (m,)
+            or self._state_key not in (None, key)
+            or (alpha is not None and (momentum is None or momentum.shape != matrix.shape[1:]))
+        ):
             log_weights = jacobian.new_full((m,), -log(m))
+            momentum = None
         else:
             log_weights = log_weights.to(jacobian)
 
         blend = log_weights.exp() @ jacobian
+        if alpha is None:
+            aggregation = self._aggregate_blend(blend)
+        elif momentum is None:
+            aggregation = torch.zeros_like(blend)
+            momentum = blend
+        else:
+            # Use the previous buffer for the oracle before incorporating this Jacobian.
+            momentum = momentum.to(blend)
+            aggregation = self._aggregate_blend(momentum)
+            momentum = momentum.lerp(blend, alpha)
+
+        if self.kappa < 1.0 / m:
+            scores = -(jacobian @ aggregation)
+            logits = (log_weights + self.eta * scores) / (1.0 + self.eta * self.radius * self.tau)
+            log_weights = self._project_log_weights(logits)
+        self._log_weights = log_weights
+        self._momentum = momentum
+        self._state_key = key
+        return aggregation.to(dtype=matrix.dtype)
+
+    def _aggregate_blend(self, blend: Tensor) -> Tensor:
+        """Returns the negative of the linear minimization oracle direction."""
         if self.norm == "linf":
             blend = blend.sign()
         elif blend.numel() > 0:
@@ -160,15 +224,7 @@ class EntropicLMOMGDA(Aggregator, Stateful, _NonDifferentiable):
             blend = blend / torch.where(scale == 0, 1.0, scale)
             norm = blend.norm()
             blend = blend / torch.where(norm == 0, 1.0, norm)
-        aggregation = self.radius * blend
-
-        if self.kappa < 1.0 / m:
-            scores = -(jacobian @ aggregation)
-            logits = (log_weights + self.eta * scores) / (1.0 + self.eta * self.radius * self.tau)
-            log_weights = self._project_log_weights(logits)
-        self._log_weights = log_weights
-        self._state_key = key
-        return aggregation.to(dtype=matrix.dtype)
+        return self.radius * blend
 
     def _project_log_weights(self, logits: Tensor) -> Tensor:
         """Applies the KL projection in log space, keeping the free weights proportional."""
@@ -192,10 +248,12 @@ class EntropicLMOMGDA(Aggregator, Stateful, _NonDifferentiable):
             n_fixed += n_clipped
 
     def __repr__(self) -> str:
+        momentum = "" if self.alpha is None else f", alpha={self.alpha!r}"
         return (
             f"{self.__class__.__name__}(norm={self.norm!r}, eta={self.eta!r}, "
-            f"radius={self.radius!r}, tau={self.tau!r}, kappa={self.kappa!r})"
+            f"radius={self.radius!r}, tau={self.tau!r}, kappa={self.kappa!r}{momentum})"
         )
 
     def __str__(self) -> str:
-        return f"{self.__class__.__name__}({self.norm})"
+        momentum = "" if self.alpha is None else f", alpha={self.alpha!r}"
+        return f"{self.__class__.__name__}({self.norm}{momentum})"

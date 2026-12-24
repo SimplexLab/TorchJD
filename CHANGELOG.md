@@ -11,6 +11,7 @@ changelog does not include internal changes that do not affect the user.
 ### Added
 
 - Added the stateful `EntropicLMOMGDA` aggregator for the Euclidean and infinity norms.
+- Added optional momentum on the blended gradient to `EntropicLMOMGDA` (Algorithm 2).
 
 ### Fixed
 
