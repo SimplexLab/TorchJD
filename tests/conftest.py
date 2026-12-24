@@ -31,13 +31,6 @@ def fix_randomness() -> None:
         torch.use_deterministic_algorithms(True)
 
 
-@fixture(autouse=True)
-def disable_tf32() -> None:
-    # PyTorch allows TF32 in cuDNN convolutions by default, which is too imprecise for some tests.
-    if DEVICE.type == "cuda":
-        torch.backends.cudnn.allow_tf32 = False
-
-
 def pytest_addoption(parser: pytest.Parser) -> None:
     parser.addoption("--runslow", action="store_true", default=False, help="run slow tests")
 
