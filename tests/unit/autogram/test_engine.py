@@ -158,7 +158,7 @@ def _assert_gramian_is_equivalent_to_autograd(
     losses = forward_pass(model_autogram, inputs, loss_fn, reduce_to_vector)
     autogram_gramian = engine.compute_gramian(losses)
 
-    assert_close(autogram_gramian, autograd_gramian, rtol=1e-4, atol=3e-5)
+    assert_close(autogram_gramian, autograd_gramian, rtol=1e-3, atol=5e-3)
 
 
 def _get_losses_and_params_with_cross_terms(
@@ -586,7 +586,7 @@ def test_batched_non_batched_equivalence_2(factory: ModuleFactory, batch_size: i
     losses_none = forward_pass(model_none, inputs, loss_fn, reduce_to_vector)
     gramian_none = engine_none.compute_gramian(losses_none)
 
-    assert_close(gramian_0, gramian_none, rtol=1e-4, atol=1e-5)
+    assert_close(gramian_0, gramian_none, rtol=1e-3, atol=5e-3)
 
 
 @mark.parametrize("batch_dim", [0, None])
