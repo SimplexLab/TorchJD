@@ -22,12 +22,12 @@ class EntropicLMOMGDA(Aggregator, Stateful, _NonDifferentiable):
     for the next call. With ``alpha=None`` (Algorithm 1), the oracle acts on the flattened
     weighted sum of the current Jacobian rows.
 
-    With ``alpha`` set, the oracle acts on the moving average of blended gradients from
-    previous calls. The first call returns zero and initializes the moving average with the
-    full blended gradient. Subsequent calls update the average using the current Jacobian
-    and the task weights from the start of the call. Algorithm 2 in the paper uses
-    ``tau=kappa=0``. Setting either parameter applies the same regularization or clipping
-    as in Algorithm 1.
+    With ``alpha=0.1`` (default) or another positive value, the oracle acts on the moving
+    average of blended gradients from previous calls. The first call returns zero and
+    initializes the moving average with the full blended gradient. Subsequent calls update
+    the average using the current Jacobian and the task weights from the start of the call.
+    Algorithm 2 in the paper uses ``tau=kappa=0``. Setting either parameter applies the
+    same regularization or clipping as in Algorithm 1.
 
     Weights start uniformly. The state resets when the number of objectives, input dtype,
     or input device changes, and also when the number of parameters changes with momentum
@@ -54,7 +54,7 @@ class EntropicLMOMGDA(Aggregator, Stateful, _NonDifferentiable):
         tau: float = 0.0,
         kappa: float = 0.0,
         *,
-        alpha: float | None = None,
+        alpha: float | None = 0.1,
     ) -> None:
         super().__init__()
         self.register_buffer("_log_weights", None)
@@ -248,12 +248,11 @@ class EntropicLMOMGDA(Aggregator, Stateful, _NonDifferentiable):
             n_fixed += n_clipped
 
     def __repr__(self) -> str:
-        momentum = "" if self.alpha is None else f", alpha={self.alpha!r}"
         return (
             f"{self.__class__.__name__}(norm={self.norm!r}, eta={self.eta!r}, "
-            f"radius={self.radius!r}, tau={self.tau!r}, kappa={self.kappa!r}{momentum})"
+            f"radius={self.radius!r}, tau={self.tau!r}, kappa={self.kappa!r}, alpha={self.alpha!r})"
         )
 
     def __str__(self) -> str:
-        momentum = "" if self.alpha is None else f", alpha={self.alpha!r}"
+        momentum = "" if self.alpha == 0.1 else f", alpha={self.alpha!r}"
         return f"{self.__class__.__name__}({self.norm}{momentum})"
