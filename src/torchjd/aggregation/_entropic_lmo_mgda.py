@@ -175,7 +175,7 @@ class EntropicLMOMGDA(Aggregator, Stateful, _NonDifferentiable):
                 f"Attribute `kappa` must be at most 1/{m}. Found kappa={self.kappa!r}."
             )
 
-        # Use at least float32 for the gradient and weight calculations on low-precision inputs.
+        # Use at least float32 for gradient calculations on low-precision inputs.
         dtype = torch.promote_types(matrix.dtype, torch.float32)
         jacobian = matrix.to(dtype=dtype)
         key = (m, matrix.dtype, matrix.device)
@@ -188,12 +188,14 @@ class EntropicLMOMGDA(Aggregator, Stateful, _NonDifferentiable):
             or self._state_key not in (None, key)
             or (alpha is not None and (momentum is None or momentum.shape != matrix.shape[1:]))
         ):
-            log_weights = jacobian.new_full((m,), -log(m))
+            log_weights = jacobian.new_full((m,), -log(m), dtype=torch.float64)
             momentum = None
         else:
-            log_weights = log_weights.to(jacobian)
+            log_weights = log_weights.to(device=jacobian.device, dtype=torch.float64)
 
-        blend = log_weights.exp() @ jacobian
+        # Keep small weight updates in float64 and cast only the weights used for the blend.
+        weights = log_weights.exp().to(dtype=jacobian.dtype)
+        blend = weights @ jacobian
         if alpha is None:
             aggregation = self._aggregate_blend(blend)
         elif momentum is None:
@@ -206,7 +208,7 @@ class EntropicLMOMGDA(Aggregator, Stateful, _NonDifferentiable):
             momentum = momentum.lerp(blend, alpha)
 
         if self.kappa < 1.0 / m:
-            scores = -(jacobian @ aggregation)
+            scores = -(jacobian @ aggregation).double()
             logits = (log_weights + self.eta * scores) / (1.0 + self.eta * self.radius * self.tau)
             log_weights = self._project_log_weights(logits)
         self._log_weights = log_weights

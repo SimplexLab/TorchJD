@@ -124,7 +124,7 @@ def test_blended_momentum_recurrence(norm: Literal["l2", "linf"], alpha: float) 
         weights = weights / weights.sum()
         state = aggregator.state_dict()
         assert_close(state["_momentum"], momentum)
-        assert_close(state["_log_weights"].exp(), weights)
+        assert_close(state["_log_weights"].exp(), weights.double())
 
 
 @mark.parametrize(
@@ -148,6 +148,23 @@ def test_floor_at_or_near_uniform(kappa: float) -> None:
     aggregator(tensor_([[1.0], [100.0], [1000.0]]))
     direction = aggregator(eye_(3))
     assert_close(direction / direction.sum(), tensor_([1.0 / 3.0] * 3))
+
+
+def test_small_weight_updates_survive_checkpoint_with_float32_jacobian() -> None:
+    matrix = tensor_([[1.0], [2.0]], dtype=torch.float32)
+    aggregator = EntropicLMOMGDA(norm="linf", eta=1e-8, alpha=None)
+    aggregator(matrix)
+    aggregator(matrix)
+
+    restored = EntropicLMOMGDA(norm="linf", eta=1e-8, alpha=None)
+    restored.load_state_dict(aggregator.state_dict())
+    assert_close(restored(matrix), tensor_([1.0], dtype=torch.float32))
+
+    # Each step increases the log ratio by eta, below float32 precision near log(0.5).
+    log_weights = restored.state_dict()["_log_weights"]
+    assert log_weights.dtype == torch.float64
+    log_ratio = (log_weights[0] - log_weights[1]).item()
+    assert_close(log_ratio, 3e-8, atol=1e-15, rtol=0.0)
 
 
 def test_weights_recover_after_softmax_underflow() -> None:
@@ -262,6 +279,7 @@ def test_low_precision_input_preserves_dtype(dtype: torch.dtype, alpha: float | 
         assert_close(aggregator(matrix), zeros_(2, dtype=dtype))
         assert aggregator.state_dict()["_momentum"].dtype == torch.float32
     assert_close(aggregator(matrix), tensor_([0.6, 0.8], dtype=dtype))
+    assert aggregator.state_dict()["_log_weights"].dtype == torch.float64
 
 
 @mark.parametrize(
