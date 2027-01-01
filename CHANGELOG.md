@@ -8,6 +8,11 @@ changelog does not include internal changes that do not affect the user.
 
 ## [Unreleased]
 
+### Added
+
+- Added `EntropicLMOMGDA` for the Euclidean and infinity norms, with support for
+  [Algorithms 1 and 2](https://arxiv.org/abs/2610.13773).
+
 ### Fixed
 
 - Fixed overflow and precision loss when computing Gramians from mixed-dtype Jacobians in

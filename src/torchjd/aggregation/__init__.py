@@ -45,6 +45,7 @@ from ._config import ConFIG
 from ._constant import Constant, ConstantWeighting
 from ._cr_mogm import CRMOGMWeighting
 from ._dualproj import DualProj, DualProjWeighting
+from ._entropic_lmo_mgda import EntropicLMOMGDA
 from ._excess_mtl import ExcessMTL, ExcessMTLWeighting
 from ._fairgrad import FairGrad, FairGradWeighting
 from ._graddrop import GradDrop
@@ -76,6 +77,7 @@ __all__ = [
     "CRMOGMWeighting",
     "DualProj",
     "DualProjWeighting",
+    "EntropicLMOMGDA",
     "ExcessMTL",
     "ExcessMTLWeighting",
     "FairGrad",
